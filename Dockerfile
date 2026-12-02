@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.4
 #
-# Custom goose image: official goose + C/C++ toolchain + Python dev +
-# headless browser automation (browser-harness skill + headless-shell).
+# Custom goose image: official goose CLI + uv + C/C++ toolchain + Python dev +
+# browser-harness (external CDP) + docling-mcp. No in-image browser.
 #
 # Sources / recommendations followed:
 #   - Official goose image: ghcr.io/aaif-goose/goose:latest
@@ -14,24 +14,21 @@
 #   - browser-harness install.md (github.com/browser-use/browser-harness):
 #     uv tool install --python 3.11 --force browser-harness
 #     browser-harness skill > <skills-dir>/browser-harness/SKILL.md
-#   - chromedp/headless-shell: multi-arch image of chrome-headless-shell
-#     (standalone binary, CDP-compatible, no GUI).
-#     Chrome 132+: old headless is a separate binary "chrome-headless-shell".
-#     CDP fully supported; extension system absent.
+#   - docling-mcp (github.com/docling-project/docling-mcp):
+#     uv tool install --python 3.11 --force docling-mcp
+#     console script: docling-mcp-server
 #
-# Runtime: headless-shell starts in headless mode with CDP on 9222.
-# browser-harness connects via BU_CDP_URL=http://localhost:9222.
+# Runtime: the headless browser is a SEPARATE podman pod member
+# (browser.container running chromedp/headless-shell). This image does NOT
+# run a browser in-process. browser-harness connects to the external browser
+# via BU_CDP_URL, which is provided/validated at runtime by the deployment
+# (the goose container joins the pod; the external browser member exposes
+# CDP at http://127.0.0.1:9222 via the shared pod netns).
 
 # ---------------------------------------------------------------------------
 # Stage 1: uv binaries from the official distroless image (uv Docker guide).
 # ---------------------------------------------------------------------------
 FROM ghcr.io/astral-sh/uv:latest AS uv-bin
-
-# ---------------------------------------------------------------------------
-# Stage 2: chrome-headless-shell binary from the chromedp image.
-# The chromedp image contains the binary at /headless-shell/headless-shell.
-# ---------------------------------------------------------------------------
-FROM chromedp/headless-shell:latest AS hs-bin
 
 # ---------------------------------------------------------------------------
 # Final stage: official goose image
@@ -42,17 +39,6 @@ FROM ghcr.io/aaif-goose/goose:latest
 # NOTE: for reproducible builds, pin a version:
 #   COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /uvx /bin/
 COPY --from=uv-bin /uv /uvx /bin/
-
-# Extract chrome-headless-shell binary from the chromedp image.
-# USER root is set for the apt-get below (goose cannot apt); COPY itself is
-# performed by the builder and is independent of the active USER.
-# glibc note: the chromedp image is built on trixie-slim (glibc 2.41); the
-# binary must not reference GLIBC symbols newer than bookworm's 2.36.
-# The build-time `headless-shell --version` check below fails the build if
-# it does.
-EXPOSE 9222
-USER root
-COPY --from=hs-bin /headless-shell/headless-shell /usr/local/bin/headless-shell
 
 # Rely on uv's documented default storage paths. For the non-root `goose`
 # user these already resolve under ~ (XDG fallback to $HOME):
@@ -66,22 +52,29 @@ COPY --from=hs-bin /headless-shell/headless-shell /usr/local/bin/headless-shell
 # ~/.local/bin, which is not on the inherited PATH.
 ENV PATH="/home/goose/.local/bin:${PATH}"
 
-# browser-harness CDP endpoint. headless-shell runs on localhost:9222.
-# Setting BU_CDP_URL tells browser-harness to use "cdp" mode
-# (BROWSER_KIND = "cdp" when BU_CDP_URL is set), not "local" mode
-# which requires a running desktop Chrome with remote-debugging enabled.
-ENV BU_CDP_URL=http://localhost:9222
+# browser-harness CDP endpoint. The headless browser is EXTERNAL (a separate
+# podman pod member). BU_CDP_URL is provided/validated at RUNTIME by the
+# deployment: the goose container joins the pod, and the external browser
+# member exposes CDP at http://127.0.0.1:9222 via the shared pod netns.
+# The default below is the pod-internal CDP ingress; it is overridden and
+# validated at runtime. Do NOT bake a localhost default that implies an
+# in-image browser.
+ENV BU_CDP_URL=http://127.0.0.1:9222
 
 # ---------------------------------------------------------------------------
 # System packages (Debian bookworm latest): C/C++ + Python dev + fonts.
 # Single layer; --no-install-recommends keeps the image lean; apt lists
 # removed so no package metadata survives in the image.
 #
-# NOTE: chromium apt package is NO LONGER installed. Instead the
-# chrome-headless-shell binary is COPY'd from the chromedp stage above.
-# headless-shell is a standalone binary; it needs glibc, fonts
-# (fonts-liberation below), and the NSS/NSPR/expat libs installed below.
+# NOTE: no browser is installed in this image (the headless browser is a
+# separate pod member). libnspr4/libnss3/libfontconfig1/libuuid1 were only
+# needed by the in-image headless-shell and are dropped. libexpat1 is kept
+# because Python's pyexpat (XML parsing) links against it.
 # ---------------------------------------------------------------------------
+# System package installation requires root; the base image inherits USER goose,
+# so elevate for the apt RUN below and drop back to goose for the uv tool RUN.
+USER root
+
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         # C/C++ toolchain (gcc/g++ 12, make 4.3, cmake 3.25). libc6-dev is a
@@ -91,26 +84,19 @@ RUN apt-get update && \
         python3 python3-venv python3-dev python3-pip \
         # Minimal fonts so rendered pages/screenshots contain text
         fonts-liberation \
-        # headless-shell runtime libraries (chromedp Containerfile deps):
-        # libnspr4, libnss3: NSS/NSPR for TLS/certificate handling
-        # libexpat1: XML parsing
-        # libfontconfig1: font rendering
-        # libuuid1: UUID generation
-        # curl: CDP readiness probe in entrypoint.sh
-        # tini: init process to reap zombie headless-shell child (chromedp docs warn about zombies).
-        # -g flag (used in ENTRYPOINT below) forwards signals to the whole process group
-        # so headless-shell gets SIGTERM on container stop, not just goose.
-        curl libnspr4 libnss3 libexpat1 libfontconfig1 libuuid1 tini \
+        # libexpat1: Python pyexpat (XML parsing) links against it.
+        # curl: general HTTP client (healthcheck / debugging).
+        curl libexpat1 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
 # ---------------------------------------------------------------------------
-# uv tools (headless browser automation + web fetch) installed as uv tools.
+# uv tools (browser-harness + web fetch + docling-mcp) installed as uv tools.
 # Runs as the goose user so all uv state lands goose-owned (no chown needed).
 # `--python 3.11` reuses the system Python 3.11 already installed above
-# (browser-harness requires >=3.11; mcp-server-fetch requires >=3.10), so uv
-# resolves against the system 3.11.2 without a managed download, avoiding a
-# ~50MB managed CPython download.
+# (browser-harness requires >=3.11; mcp-server-fetch requires >=3.10;
+# docling-mcp requires >=3.10), so uv resolves against the system 3.11.2
+# without a managed download, avoiding a ~50MB managed CPython download.
 # NOTE: if a future tool bumps its requires-python above the system Python,
 # uv will fall back to a managed CPython download. Pin uv image tag for
 # reproducible builds if needed.
@@ -121,11 +107,18 @@ USER goose
 # `--python 3.11` reuses the system Python 3.11 installed via apt above,
 # avoiding a managed CPython download (~50MB). browser-harness supports
 # >=3.11; mcp-server-fetch requires >=3.10; ddgs has no minimum Python
-# floor. 3.12 is preferred by upstream browser-harness but 3.11 is the
-# system version already present in the image, so no extra Python is pulled.
+# floor; docling-mcp requires >=3.10. 3.12 is preferred by upstream
+# browser-harness but 3.11 is the system version already present in the
+# image, so no extra Python is pulled.
 RUN uv tool install --python 3.11 --force browser-harness && \
     uv tool install --python 3.11 --force mcp-server-fetch && \
     uv tool install --python 3.11 --force ddgs && \
+    uv tool install --python 3.11 --force docling-mcp && \
+    # docling-mcp pre-warm (remote-delegation mode): the server delegates
+    # document conversion to a remote docling service at runtime via
+    # DOCLING_MCP_CONVERSION_MODE=remote and DOCLING_MCP_SERVICE_URL.
+    # We do NOT download heavy local models at build time; the remote
+    # service handles conversion. Set these env vars at runtime.
     # Register the skill where goose discovers skills. `browser-harness skill`
     # already emits the full SKILL.md including its YAML frontmatter (name +
     # description), so redirect it directly — do NOT prepend another
@@ -138,44 +131,34 @@ RUN uv tool install --python 3.11 --force browser-harness && \
     browser-harness --version && \
     test -x /home/goose/.local/bin/mcp-server-fetch && \
     test -x /home/goose/.local/bin/ddgs && \
+    test -x /home/goose/.local/bin/docling-mcp-server && \
     gcc --version | head -n1 && \
     g++ --version | head -n1 && \
     make --version | head -n1 && \
     cmake --version | head -n1 && \
     python3 --version && \
     python3 -m pip --version && \
-    headless-shell --version && \
     test -s /home/goose/.agents/skills/browser-harness/SKILL.md
 
-# ---------------------------------------------------------------------------
-# Entrypoint script: start headless-shell in the background with CDP
-# on port 9222, wait for the port to be ready, then exec goose.
-# headless-shell is chrome-headless-shell: a standalone binary that still
-# needs --no-sandbox in a non-root container without a seccomp profile
-# (the official chromedp run.sh uses --no-sandbox for the same reason).
-# --disable-dev-shm-usage is still recommended because /dev/shm defaults to
-# 64 MB in most containers, too small for Chromium rendering.
-# ---------------------------------------------------------------------------
-COPY --chmod=0755 entrypoint.sh /entrypoint.sh
-
-USER goose
-
 # Keep the official non-root user; WORKDIR inherited from base image.
+USER goose
 WORKDIR /home/goose
 
-# tini wraps the entrypoint as PID 1 (reaps zombie headless-shell children).
-# -g: forward signals to the process group so headless-shell gets SIGTERM
-# too, not just goose. Without -g, headless-shell is killed abruptly when
-# the container stops.
-ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/entrypoint.sh"]
+# Direct goose entrypoint (matches the official image default). No init
+# wrapper is needed: the browser is a separate pod member, so there is no
+# in-image child process to reap.
+ENTRYPOINT ["/usr/local/bin/goose"]
 
-# Runtime health check: probe the CDP endpoint to confirm headless-shell is
-# actually serving (not just that the binary exists). goose --version and
-# headless-shell --version confirm the core binaries are reachable.
+# Runtime health check: confirm the core toolchain is alive. The CDP probe
+# is gone because the browser is external (not a port this container
+# listens on). docling-mcp-server has no --version flag; its --help exit
+# code is typer's behavior and is not runtime-confirmed, so the probe is
+# wrapped in `|| true` — a non-zero --help exit can never mark the container
+# unhealthy. The toolchain checks above it are exact and must pass.
 HEALTHCHECK --interval=30s --timeout=15s --start-period=30s --retries=3 \
-    CMD curl -sf http://localhost:9222/json/version && goose --version && headless-shell --version && browser-harness --version
+    CMD goose --version && uv --version && browser-harness --version && (docling-mcp-server --help >/dev/null 2>&1 || true)
 
 LABEL org.opencontainers.image.title="goose-custom" \
-      org.opencontainers.image.description="goose + C/C++ + Python dev + headless browser (browser-harness + headless-shell)" \
+      org.opencontainers.image.description="goose + C/C++ + Python dev + browser-harness (external CDP) + docling-mcp" \
       org.opencontainers.image.vendor="AAIF" \
       org.opencontainers.image.source="https://github.com/aaif-goose/goose"
