@@ -147,7 +147,7 @@ WORKDIR /home/goose
 # Direct goose entrypoint (matches the official image default). No init
 # wrapper is needed: the browser is a separate pod member, so there is no
 # in-image child process to reap.
-ENTRYPOINT ["/usr/local/bin/goose"]
+ENTRYPOINT ["sleep", "infinity"]
 
 # Runtime health check: confirm the core toolchain is alive. The CDP probe
 # is gone because the browser is external (not a port this container
