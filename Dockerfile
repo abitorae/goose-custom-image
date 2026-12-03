@@ -83,7 +83,7 @@ RUN apt-get update && \
         # Python dev (python3.11, venv, dev headers, pip)
         python3 python3-venv python3-dev python3-pip \
         # Minimal fonts so rendered pages/screenshots contain text
-        fonts-liberation \
+        fonts-liberation fonts-noto-cjk \
         # libexpat1: Python pyexpat (XML parsing) links against it.
         # curl: general HTTP client (healthcheck / debugging).
         curl libexpat1 \
@@ -151,12 +151,11 @@ ENTRYPOINT ["sleep", "infinity"]
 
 # Runtime health check: confirm the core toolchain is alive. The CDP probe
 # is gone because the browser is external (not a port this container
-# listens on). docling-mcp-server has no --version flag; its --help exit
-# code is typer's behavior and is not runtime-confirmed, so the probe is
-# wrapped in `|| true` — a non-zero --help exit can never mark the container
-# unhealthy. The toolchain checks above it are exact and must pass.
+# listens on). docling-mcp is an optional MCP tool (delegates to the
+# pod-local docling-serve container) and is NOT gated in the healthcheck —
+# a broken docling-mcp should not mark the goose container unhealthy.
 HEALTHCHECK --interval=30s --timeout=15s --start-period=30s --retries=3 \
-    CMD goose --version && uv --version && browser-harness --version && (docling-mcp-server --help >/dev/null 2>&1 || true)
+    CMD goose --version && uv --version && browser-harness --version
 
 LABEL org.opencontainers.image.title="goose-custom" \
       org.opencontainers.image.description="goose + C/C++ + Python dev + browser-harness (external CDP) + docling-mcp" \
