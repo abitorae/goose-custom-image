@@ -28,12 +28,18 @@
 # ---------------------------------------------------------------------------
 # Stage 1: uv binaries from the official distroless image (uv Docker guide).
 # ---------------------------------------------------------------------------
-FROM ghcr.io/astral-sh/uv:latest AS uv-bin
+FROM ghcr.io/astral-sh/uv:0.13.15 AS uv-bin
+
+# ---------------------------------------------------------------------------
+# Node.js 22 runtime: node/npm/npx for browser tooling (copied into the
+# final goose stage below).
+# ---------------------------------------------------------------------------
+FROM node:22.24.0-bookworm-slim AS node-runtime
 
 # ---------------------------------------------------------------------------
 # Final stage: official goose image
 # ---------------------------------------------------------------------------
-FROM ghcr.io/aaif-goose/goose:latest
+FROM ghcr.io/aaif-goose/goose:1.63.0 AS base
 
 # uv/uvx from the distroless image (recommended by the uv Docker guide).
 # NOTE: for reproducible builds, pin a version:
@@ -91,6 +97,20 @@ RUN apt-get update && \
     && rm -rf /var/lib/apt/lists/*
 
 # ---------------------------------------------------------------------------
+# Node.js 22 runtime (node/npm/npx) for browser tooling. Copied from the
+# node-runtime stage; npm/npx are re-linked into /usr/local/bin. Still under
+# USER root so the copies and symlinks land in root-owned locations.
+# ---------------------------------------------------------------------------
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && \
+    ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && \
+    node --version && \
+    npm --version && \
+    npx --version && \
+    test "$(node --version)" = "v22.24.0"
+
+# ---------------------------------------------------------------------------
 # uv tools (browser-harness + web fetch + docling-mcp) installed as uv tools.
 # Runs as the goose user so all uv state lands goose-owned (no chown needed).
 # `--python 3.11` reuses the system Python 3.11 already installed above
@@ -110,10 +130,10 @@ USER goose
 # floor; docling-mcp requires >=3.10. 3.12 is preferred by upstream
 # browser-harness but 3.11 is the system version already present in the
 # image, so no extra Python is pulled.
-RUN uv tool install --python 3.11 --force browser-harness && \
-    uv tool install --python 3.11 --force mcp-server-fetch && \
-    uv tool install --python 3.11 --force ddgs && \
-    uv tool install --python 3.11 --force docling-mcp && \
+RUN uv tool install --python 3.11 --force browser-harness==0.1.16 && \
+    uv tool install --python 3.11 --force mcp-server-fetch==2026.11.11 && \
+    uv tool install --python 3.11 --force ddgs==9.16.1 && \
+    uv tool install --python 3.11 --force docling-mcp==3.5.1 && \
     # docling-mcp pre-warm (remote-delegation mode): the server delegates
     # document conversion to a remote docling service at runtime via
     # DOCLING_MCP_CONVERSION_MODE=remote and DOCLING_MCP_SERVICE_URL.
