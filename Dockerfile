@@ -175,6 +175,29 @@ RUN uv tool install --python 3.11 --force browser-harness==0.1.16 && \
 RUN goose plugin install https://github.com/DietrichGebert/ponytail.git && \
     goose skills list | grep -q '^ponytail:ponytail '
 
+# ---------------------------------------------------------------------------
+# taste-skill has no supported goose plugin manifest (plugin.json, .plugin/plugin.json, .goose-plugin/plugin.json, gemini-extension.json), so `goose plugin install` does not apply.
+# Its single skill (frontmatter name: design-taste-frontend) is flat-copied into
+# the agents skills dir, the same way browser-harness is installed.
+# Pinned to tag v2.5.1 for reproducible builds.
+# The skill dir is about 40 MB; the shallow clone is removed in-layer so it
+# does not bloat the final image.
+# Runtime Node 22 is present; the browser-check scripts need CHROME_PATH
+# pointing at the external headless-shell container the subagent invokes.
+# Build-time verification: `goose skills list` must report design-taste-frontend.
+#
+# ---------------------------------------------------------------------------
+RUN git clone --depth 1 \
+        --branch v2.5.1 \
+        https://github.com/Leonxlnx/taste-skill.git \
+        /tmp/taste-skill && \
+        mkdir -p /home/goose/.agents/skills/design-taste-frontend && \
+        cp -r /tmp/taste-skill/skills/taste-skill/. \
+        /home/goose/.agents/skills/design-taste-frontend/ && \
+        rm -rf /tmp/taste-skill && \
+        goose skills list | \
+        grep -q '^design-taste-frontend '
+
 # Keep the official non-root user; WORKDIR inherited from base image.
 USER goose
 WORKDIR /home/goose
