@@ -92,7 +92,8 @@ RUN apt-get update && \
         fonts-liberation fonts-noto-cjk \
         # libexpat1: Python pyexpat (XML parsing) links against it.
         # curl: general HTTP client (healthcheck / debugging).
-        curl libexpat1 \
+        # git: required by `goose plugin install` to clone git-backed plugins.
+        git curl libexpat1 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
@@ -159,6 +160,20 @@ RUN uv tool install --python 3.11 --force browser-harness==0.1.16 && \
     python3 --version && \
     python3 -m pip --version && \
     test -s /home/goose/.agents/skills/browser-harness/SKILL.md
+
+# ---------------------------------------------------------------------------
+# goose plugins (git-backed). Installed as the goose user so the plugin lands
+# under ~/.agents/plugins (<plugin-name>/), goose-owned.
+#
+# ponytail (github.com/DietrichGebert/ponytail) is a goose plugin providing
+# ponytail skills; its namespaced skill name is ponytail:ponytail.
+#
+# Build-time verification: `goose skills list` must report the plugin's
+# namespaced skill (ponytail:ponytail), proving the plugin was installed and
+# its skills are discoverable at runtime.
+# ---------------------------------------------------------------------------
+RUN goose plugin install https://github.com/DietrichGebert/ponytail.git && \
+    goose skills list | grep -q '^ponytail:ponytail '
 
 # Keep the official non-root user; WORKDIR inherited from base image.
 USER goose
