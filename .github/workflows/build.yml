@@ -33,6 +33,12 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v4
 
+      - name: Lint Dockerfile
+        # --failure-threshold warning: the info-level rules this file
+        # deliberately accepts (DL3009 apt lists kept in the cache mount,
+        # DL3059 consecutive RUNs) must not fail CI.
+        run: docker run --rm -v "$PWD:/in" hadolint/hadolint:v2.17.0 hadolint --failure-threshold warning /in/Dockerfile
+
       - name: Login to GHCR
         uses: docker/login-action@v4
         with:
@@ -56,6 +62,7 @@ jobs:
           context: .
           push: true
           platforms: linux/amd64
+          build-args: VCS_REF=${{ github.sha }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
