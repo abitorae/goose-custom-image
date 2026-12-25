@@ -341,6 +341,26 @@ RUN git clone --depth 1 --branch v5.0.2 \
     test -s /home/goose/.agents/skills/humanizer/SKILL.md && \
     goose skills list | grep -q '^humanizer '
 
+# ---------------------------------------------------------------------------
+# humanizer-zh agent skill (op7418/Humanizer-zh, Chinese localization of
+# blader/humanizer). The repo has NO git tags, so it is pinned directly to
+# commit SHA f4518a8eab97b8bfebc66a89d34320a89bef6930 (main HEAD at build
+# authoring time); the clone is asserted against that SHA so a force-push
+# fails the build instead of silently changing the image.
+# Only the self-contained root SKILL.md is kept (plus LICENSE); README,
+# CHANGELOG and tests/ never enter the image.
+# Build-time verification: `goose skills list` must report humanizer-zh.
+# ---------------------------------------------------------------------------
+RUN git clone --depth 1 \
+        https://github.com/op7418/Humanizer-zh.git /tmp/humanizer-zh && \
+    test "$(git -C /tmp/humanizer-zh rev-parse HEAD)" = "f4518a8eab97b8bfebc66a89d34320a89bef6930" && \
+    mkdir -p /home/goose/.agents/skills/humanizer-zh && \
+    cp /tmp/humanizer-zh/SKILL.md /home/goose/.agents/skills/humanizer-zh/SKILL.md && \
+    cp /tmp/humanizer-zh/LICENSE /home/goose/.agents/skills/humanizer-zh/LICENSE && \
+    rm -rf /tmp/humanizer-zh && \
+    test -s /home/goose/.agents/skills/humanizer-zh/SKILL.md && \
+    goose skills list | grep -q '^humanizer-zh '
+
 # Final runtime identity: the goose user, addressed numerically (1000:1000 —
 # /etc/passwd in this image maps goose to UID/GID 1000, same as the base). The
 # numeric form lets a host resolve/override the container UID (rootless podman
