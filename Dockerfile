@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1.9@sha256:fe40cf4e92cd0c467be2cfc30657a680ae2398318afd50b0c80585784c604f28
 #
 # Custom goose image: official goose CLI + uv + C/C++ toolchain + Python dev +
-# browser-harness (external CDP) + docling-mcp. No in-image browser.
+# browser-harness (external CDP) + docling-mcp + officecli + officecli skills.
+# No in-image browser.
 #
 # Sources / recommendations followed:
 #   - Official goose image: ghcr.io/aaif-goose/goose:1.63.0
@@ -17,6 +18,9 @@
 #   - docling-mcp (github.com/docling-project/docling-mcp):
 #     uv tool install --python 3.11 --force docling-mcp
 #     console script: docling-mcp-server
+#   - OfficeCLI (github.com/iOfficeAI/OfficeCLI): pinned release asset
+#     officecli-linux-x64 -> /opt/officecli + /usr/local/bin symlink, the
+#     project's own .oss-scanner/Dockerfile container pattern
 #
 # Runtime: the headless browser is a SEPARATE podman pod member
 # (browser.container running chromedp/headless-shell). This image does NOT
@@ -27,10 +31,13 @@
 #
 # Reproducibility: every base image is pinned by tag AND by manifest-list
 # digest, so a moved tag cannot silently change the build. Bump tag and digest
-# together (digest = `docker buildx imagetools inspect <ref>`). The three git
+# together (digest = `docker buildx imagetools inspect <ref>`). The git
 # skill/plugin clones are pinned to a tag AND asserted against the tag's commit
 # SHA, so a force-pushed (moved) tag fails the build instead of silently
 # changing it. uv tool transitive dependencies are pinned via constraints.txt.
+# The OfficeCLI release asset is pinned by release tag AND checked against the
+# sha256 published in that release's SHA256SUMS asset, so a re-uploaded asset
+# fails the build instead of silently changing the image.
 
 # Node.js runtime version: single source of truth for the node-runtime stage
 # tag below and for the version assertion in the node-install RUN. Declared
@@ -105,6 +112,14 @@ ENV BH_TELEMETRY=0
 # DOCLING_MCP_SERVICE_URL.
 ENV DOCLING_MCP_CONVERSION_MODE=remote
 
+# OfficeCLI container settings. OFFICECLI_NO_AUTO_RESIDENT=1 disables the
+# background resident process that keeps a document in memory between
+# commands (the project's own container convention, .oss-scanner/Dockerfile);
+# OFFICECLI_SKIP_UPDATE=1 disables the background auto-update check, which
+# cannot work in an immutable image layer.
+ENV OFFICECLI_NO_AUTO_RESIDENT=1
+ENV OFFICECLI_SKIP_UPDATE=1
+
 # ---------------------------------------------------------------------------
 # System packages (Debian bookworm latest): C/C++ + Python dev + fonts.
 # Single layer; --no-install-recommends keeps the image lean. Both the apt
@@ -170,6 +185,44 @@ RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && \
     npm --version && \
     npx --version && \
     test "$(node --version)" = "v${NODE_VERSION}"
+
+# ---------------------------------------------------------------------------
+# OfficeCLI (github.com/iOfficeAI/OfficeCLI): self-contained .NET binary for
+# .docx/.xlsx/.pptx (no LibreOffice/Java/Python runtime needed). Installed
+# from the pinned release asset, not install.sh: install.sh always targets
+# $HOME/.local/bin and has no prefix/sudo option, so it cannot produce a
+# root-owned /usr/local/bin install.
+#
+# Layout mirrors the project's own container pattern (.oss-scanner/Dockerfile):
+# the binary lives in /opt/officecli and is symlinked into /usr/local/bin, so
+# it is on the default PATH for every user (including the runtime UID 1000).
+# Still under USER root so both paths are root-owned.
+#
+# Reproducibility: the release tag is pinned AND the downloaded asset is
+# checked against the sha256 published in that release's SHA256SUMS asset, so
+# a re-uploaded asset fails the build instead of silently changing the image.
+# Bump OFFICECLI_VERSION and the expected digest together.
+#
+# Build-time verification: `officecli --version` (documented in the project
+# README) must print the pinned version, and the symlink must resolve to an
+# executable. The MCP server (`officecli mcp`, stdio) is NOT started here.
+#
+# Runtime note: no goose config.yaml is baked into this image (the base image
+# ships /home/goose/.config/goose/config.yaml and overwriting it would drop
+# the base config). Register the officecli MCP extension at runtime instead,
+# the same way docling-mcp is handled: type stdio, cmd `officecli`,
+# args ["mcp"].
+# ---------------------------------------------------------------------------
+ARG OFFICECLI_VERSION=1.0.167
+ARG OFFICECLI_SHA256=9ed340e1ca20cb4a99f6d970777d835d01b4f5860dbf48c03551b521912f2505
+RUN mkdir -p /opt/officecli && \
+    curl -fsSL --retry 3 -o /opt/officecli/officecli \
+        "https://github.com/iOfficeAI/OfficeCLI/releases/download/v${OFFICECLI_VERSION}/officecli-linux-x64" && \
+    echo "${OFFICECLI_SHA256}  /opt/officecli/officecli" | sha256sum -c - && \
+    chmod 0755 /opt/officecli/officecli && \
+    ln -sf /opt/officecli/officecli /usr/local/bin/officecli && \
+    test -x /usr/local/bin/officecli && \
+    test "$(officecli --version)" = "${OFFICECLI_VERSION}"
 
 # ---------------------------------------------------------------------------
 # Pinned transitive dependency constraints for the uv tool installs below.
@@ -285,7 +338,7 @@ RUN git clone --depth 1 --branch v5.4.0 \
         /home/goose/.agents/plugins/ponytail/benchmarks \
         /home/goose/.agents/plugins/ponytail/docs \
         /home/goose/.agents/plugins/ponytail/i18n && \
-    goose skills list | grep -q '^ponytail:ponytail '
+    goose skills list | grep '^ponytail:ponytail ' >/dev/null
 
 # ---------------------------------------------------------------------------
 # taste-skill has no supported goose plugin manifest (plugin.json,
@@ -317,7 +370,7 @@ RUN git clone --depth 1 \
         /home/goose/.agents/skills/design-taste-frontend/ && \
         rm -rf /tmp/taste-skill && \
         goose skills list | \
-        grep -q '^design-taste-frontend '
+        grep '^design-taste-frontend ' >/dev/null
 
 # ---------------------------------------------------------------------------
 # humanizer agent skill (blader/humanizer, rewrites AI-sounding prose). Pinned
@@ -339,7 +392,7 @@ RUN git clone --depth 1 --branch v5.0.2 \
     cp /tmp/humanizer/SKILL.md /home/goose/.agents/skills/humanizer/SKILL.md && \
     rm -rf /tmp/humanizer && \
     test -s /home/goose/.agents/skills/humanizer/SKILL.md && \
-    goose skills list | grep -q '^humanizer '
+    goose skills list | grep '^humanizer ' >/dev/null
 
 # ---------------------------------------------------------------------------
 # humanizer-zh agent skill (op7418/Humanizer-zh, Chinese localization of
@@ -359,7 +412,53 @@ RUN git clone --depth 1 \
     cp /tmp/humanizer-zh/LICENSE /home/goose/.agents/skills/humanizer-zh/LICENSE && \
     rm -rf /tmp/humanizer-zh && \
     test -s /home/goose/.agents/skills/humanizer-zh/SKILL.md && \
-    goose skills list | grep -q '^humanizer-zh '
+    goose skills list | grep '^humanizer-zh ' >/dev/null
+
+# ---------------------------------------------------------------------------
+# OfficeCLI agent skills (github.com/iOfficeAI/OfficeCLI, skills/). The
+# OfficeCLI binary embeds these skills, but goose is not a detected agent, so
+# the on-disk skill files are installed for goose discovery. One umbrella skill
+# (officecli) plus 10 sub-skills, each copied as a whole folder so companion
+# files (e.g. morph-ppt/reference/ style libraries) are preserved.
+#
+# Pinned to tag v1.0.167 (the same version as the binary above) for
+# reproducible builds, and additionally to its commit SHA
+# (0a437dd50df5e4dd31fed61e217f1cb006cc1e38), asserted right after the clone:
+# a force-pushed/moved tag cannot silently change what ends up in the image.
+#
+# Cross-skill link caveat: OfficeCLI's own installer rewrites the markdown
+# links between skills; this manual copy skips that step. The shipped skills
+# have no `[text](../officecli-*/...)` links; their cross-skill references are
+# repo-root-relative backticked paths like `skills/officecli-pptx/SKILL.md`,
+# which do NOT resolve from ~/.agents/skills/<skill>/. The one true `../`
+# reference (morph-ppt-3d/SKILL.md -> ../morph-ppt/reference/styles/INDEX.md)
+# does resolve, because all 11 folders are installed as siblings.
+#
+# Only the skill folders are copied: the repo's git history and top-level docs
+# never enter the image, and the shallow clone is removed in-layer.
+# Build-time verification: every skill folder must have a non-empty SKILL.md
+# and `goose skills list` must report all 11 skills.
+# ---------------------------------------------------------------------------
+RUN git clone --depth 1 --branch "v${OFFICECLI_VERSION}" \
+        https://github.com/iOfficeAI/OfficeCLI.git /tmp/officecli-src && \
+    test "$(git -C /tmp/officecli-src rev-parse HEAD)" = "0a437dd50df5e4dd31fed61e217f1cb006cc1e38" && \
+    for skill in officecli officecli-pptx officecli-docx officecli-xlsx \
+            morph-ppt morph-ppt-3d officecli-pitch-deck \
+            officecli-academic-paper officecli-data-dashboard \
+            officecli-financial-model officecli-word-form; do \
+        mkdir -p "/home/goose/.agents/skills/${skill}" && \
+        cp -a "/tmp/officecli-src/skills/${skill}/." \
+            "/home/goose/.agents/skills/${skill}/" && \
+        rm -rf "/home/goose/.agents/skills/${skill}/.git" && \
+        test -s "/home/goose/.agents/skills/${skill}/SKILL.md" || exit 1; \
+    done && \
+    rm -rf /tmp/officecli-src && \
+    for skill in officecli officecli-pptx officecli-docx officecli-xlsx \
+            morph-ppt morph-ppt-3d officecli-pitch-deck \
+            officecli-academic-paper officecli-data-dashboard \
+            officecli-financial-model officecli-word-form; do \
+        goose skills list | grep "^${skill} " >/dev/null || exit 1; \
+    done
 
 # Final runtime identity: the goose user, addressed numerically (1000:1000 —
 # /etc/passwd in this image maps goose to UID/GID 1000, same as the base). The
@@ -404,7 +503,7 @@ HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 \
     CMD ["/bin/bash","-o","pipefail","-c","goose --version >/dev/null && test -x /home/goose/.local/bin/browser-harness && test -x /usr/local/bin/node"]
 
 LABEL org.opencontainers.image.title="goose-custom" \
-      org.opencontainers.image.description="goose + C/C++ + Python dev + browser-harness (external CDP) + docling-mcp" \
+      org.opencontainers.image.description="goose + C/C++ + Python dev + browser-harness (external CDP) + docling-mcp + officecli + officecli skills" \
       org.opencontainers.image.vendor="AAIF" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.source="https://github.com/abitorae/goose-custom-image" \
